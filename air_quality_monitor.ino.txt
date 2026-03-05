@@ -1,0 +1,269 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include "DHT.h"
+#include <FS.h> // SPIFFS file system for logging
+
+// ------------------- PINS AND DEFINITIONS -------------------
+#define MQ135_PIN A0
+#define DHTPIN D5
+#define DHTTYPE DHT11
+#define BUZZER_PIN D6
+#define LED_PIN D7
+#define PIR_PIN D8 // optional PIR motion sensor
+
+// ------------------- OBJECTS -------------------
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+ESP8266WebServer server(80);
+DHT dht(DHTPIN, DHTTYPE);
+
+// ------------------- WIFI SETTINGS -------------------
+const char* ssid = "comp";
+const char* password = "12345678";
+
+// ------------------- GLOBAL VARIABLES -------------------
+unsigned long lastUpdate = 0;
+int air_quality = 0;
+float temperature = 0;
+float humidity = 0;
+bool pirDetected = false;
+String statusMessage = "";
+
+// ------------------- FUNCTION PROTOTYPES -------------------
+void readSensors();
+void updateLCD();
+void checkAlerts();
+void handleRoot();
+void handleData();
+void logData();
+void playAlertTone(int severity);
+String getAirQualityStatus(int aq);
+void blinkLED(int times, int delayTime);
+void setupWebServer();
+void createSPIFFSLog();
+void saveDataToSPIFFS(String data);
+
+// ------------------- SETUP -------------------
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(D2, D1);
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0); lcd.print("Air Quality Sys");
+  lcd.setCursor(0, 1); lcd.print("Initializing...");
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(PIR_PIN, INPUT);
+  dht.begin();
+
+  // Connect to WiFi
+  WiFi.begin(ssid, password);
+  lcd.clear();
+  lcd.setCursor(0,0); lcd.print("Connecting WiFi...");
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nConnected!");
+
+  lcd.clear();
+  lcd.setCursor(0,0); lcd.print("WiFi Connected");
+  lcd.setCursor(0,1); lcd.print(WiFi.localIP());
+
+  // SPIFFS setup
+  SPIFFS.begin();
+  createSPIFFSLog();
+
+  // Setup web server
+  setupWebServer();
+  server.begin();
+  Serial.println("Web server started.");
+}
+
+// ------------------- MAIN LOOP -------------------
+void loop() {
+  server.handleClient();
+  if (millis() - lastUpdate >= 1000) {
+    lastUpdate = millis();
+    readSensors();
+    updateLCD();
+    checkAlerts();
+    logData();
+  }
+}
+
+// ------------------- SENSOR READ FUNCTION -------------------
+void readSensors() {
+  air_quality = analogRead(MQ135_PIN);
+  temperature = dht.readTemperature();
+  humidity = dht.readHumidity();
+  pirDetected = digitalRead(PIR_PIN);
+
+  if (isnan(temperature)) temperature = 0;
+  if (isnan(humidity)) humidity = 0;
+
+  statusMessage = getAirQualityStatus(air_quality);
+}
+
+// ------------------- UPDATE LCD -------------------
+void updateLCD() {
+  static bool showStatus = false;
+  static unsigned long lastSwitch = 0;
+
+  if (millis() - lastSwitch >= 3000) {
+    lastSwitch = millis();
+    showStatus = !showStatus;
+    lcd.clear();
+    lcd.setCursor(0,0);
+    lcd.print("Air Quality Sys");
+    lcd.setCursor(0,1);
+
+    if(showStatus){
+      lcd.print(statusMessage);
+    } else {
+      lcd.print("AQ:"); lcd.print(air_quality);
+      lcd.print(" T:"); lcd.print((int)temperature); lcd.print("C ");
+      lcd.print("H:"); lcd.print((int)humidity);
+    }
+  }
+}
+
+// ------------------- CHECK ALERTS -------------------
+void checkAlerts() {
+  if (air_quality > 200) {
+    digitalWrite(LED_PIN, HIGH);
+    playAlertTone(3); // high severity
+    blinkLED(3, 300);
+  } else if (air_quality > 70) {
+    digitalWrite(LED_PIN, HIGH);
+    playAlertTone(2); // medium severity
+  } else {
+    digitalWrite(LED_PIN, LOW);
+    noTone(BUZZER_PIN);
+  }
+}
+
+// ------------------- GET STATUS -------------------
+String getAirQualityStatus(int aq) {
+  if(aq <= 70) return "Fresh & Safe";
+  else if(aq <= 200) return "Moderate";
+  else return "Danger";
+}
+
+// ------------------- PLAY ALERT TONE -------------------
+void playAlertTone(int severity) {
+  int toneFreq = 0;
+  int duration = 400;
+  if(severity == 1) toneFreq = 1000;
+  else if(severity == 2) toneFreq = 1200;
+  else if(severity == 3) toneFreq = 1500;
+  tone(BUZZER_PIN, toneFreq, duration);
+}
+
+// ------------------- BLINK LED -------------------
+void blinkLED(int times, int delayTime) {
+  for(int i = 0; i < times; i++){
+    digitalWrite(LED_PIN, HIGH);
+    delay(delayTime);
+    digitalWrite(LED_PIN, LOW);
+    delay(delayTime);
+  }
+}
+
+// ------------------- WEB SERVER PAGES -------------------
+void setupWebServer() {
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+}
+
+// ------------------- HANDLE ROOT PAGE -------------------
+void handleRoot() {
+  String page = "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>";
+  page += "<meta name='viewport' content='width=device-width, initial-scale=1.0'>";
+  page += "<title>IoT Air Quality Monitor</title>";
+
+  // CSS
+  page += "<style>";
+  page += "body { font-family: Arial, sans-serif; margin:0; padding:0; background:#021a41; color:#fff; }";
+  page += "h1, h2 { text-align:center; }";
+  page += "h1 { margin-top:20px; font-size:36px; color:#00ffea; }";
+  page += "h2 { margin-top:10px; font-size:24px; color:#ffaa00; }";
+  page += "p { font-size:20px; margin:5px; }";
+  page += "div.card { background:#0a2c5d; border-radius:10px; padding:20px; margin:10px auto; max-width:800px; box-shadow: 0 0 15px rgba(0,255,255,0.4); }";
+  page += "#bar { width:100%; max-width:850px; background:#eee; border-radius:15px; margin:30px auto; box-shadow:inset 0 0 10px rgba(0,0,0,0.4); }";
+  page += "#fill { height:30px; width:0%; border-radius:20px; transition:width 0.5s ease-in-out, background 0.5s; box-shadow:0 0 15px rgba(0,255,0,0.7); }";
+  page += "#fill.safe { background:linear-gradient(90deg, #00ff00, #00cc00); }";
+  page += "#fill.moderate { background:linear-gradient(90deg, #ff9900, #cc6600); }";
+  page += "#fill.danger { background:linear-gradient(90deg, #ff0000, #990000); }";
+  page += "@keyframes pulse { 0% {transform: scale(1);} 50% {transform: scale(1.05);} 100% {transform: scale(1);} }";
+  page += "div.card:hover { animation: pulse 1s infinite; }";
+  page += "</style>";
+
+  // JavaScript
+  page += "<script>";
+  page += "function map(x,in_min,in_max,out_min,out_max){ return (x-in_min)*(out_max-out_min)/(in_max-in_min)+out_min; }";
+  page += "function fetchData(){";
+  page += "fetch('/data').then(r=>r.text()).then(v=>{";
+  page += "let d=v.split(',');";
+  page += "let aq=parseInt(d[0]);";
+  page += "let temp=d[1];";
+  page += "let hum=d[2];";
+  page += "document.getElementById('aq').innerHTML=aq;";
+  page += "document.getElementById('temp').innerHTML=temp;";
+  page += "document.getElementById('hum').innerHTML=hum;";
+  page += "let fill=document.getElementById('fill');";
+  page += "let percent=0;";
+  page += "if(aq<=70) percent=map(aq,0,70,0,33);";
+  page += "else if(aq<=200) percent=map(aq,71,200,34,66);";
+  page += "else percent=map(aq,201,1000,67,100);";
+  page += "fill.style.width=percent+'%';";
+  page += "if(aq<=70){ fill.className='safe'; }";
+  page += "else if(aq<=200){ fill.className='moderate'; }";
+  page += "else{ fill.className='danger'; }";
+  page += "});}";
+  page += "setInterval(fetchData,1000);";
+  page += "</script>";
+  page += "</head><body>";
+  page += "<h1>IoT Air Quality Monitor</h1>";
+
+  // Main card
+  page += "<div class='card'>";
+  page += "<h2>Sensor Readings</h2>";
+  page += "<p>Air Quality: <span id='aq'>0</span></p>";
+  page += "<p>Temperature: <span id='temp'>0</span> &deg;C</p>";
+  page += "<p>Humidity: <span id='hum'>0</span> %</p>";
+  page += "<div id='bar'><div id='fill'></div></div>";
+  page += "</div>";
+
+  page += "<footer style='text-align:center; margin-top:30px; font-size:14px; color:#aaa;'>IoT Air Quality System</footer>";
+  page += "</body></html>";
+
+  server.send(200, "text/html", page);
+}
+
+// ------------------- HANDLE SENSOR DATA -------------------
+void handleData() {
+  String data = String(air_quality) + "," + String(temperature) + "," + String(humidity);
+  server.send(200, "text/plain", data);
+}
+
+// ------------------- DATA LOGGING -------------------
+void logData() {
+  String logLine = String(millis()) + "," + String(air_quality) + "," + String(temperature) + "," + String(humidity) + "\n";
+  saveDataToSPIFFS(logLine);
+}
+
+void createSPIFFSLog() {
+  if(!SPIFFS.exists("/log.csv")){
+    File f = SPIFFS.open("/log.csv", "w");
+    if(f){ f.println("Time,AirQuality,Temperature,Humidity"); f.close(); }
+  }
+}
+
+void saveDataToSPIFFS(String data) {
+  File f = SPIFFS.open("/log.csv", "a");
+  if(f){ f.print(data); f.close(); }
+}
